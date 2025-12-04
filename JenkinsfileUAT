@@ -1,0 +1,332 @@
+pipeline {
+    agent any
+    environment {
+        IMAGE_NAME = "infyshinetech/identity-service"
+        FILE = "identity-service"
+        KUBECONFIG = "C:\\Users\\infyshine\\.kube\\config"
+    }
+
+    stages { 
+		stage('Merge DEV into 1.0') {
+            steps {
+                script {
+                    def sourceBranch = '1.0'
+                    def targetBranch = 'UAT'
+ 
+                    bat 'git config --global user.name "Java Team"'
+                    bat 'git config --global user.email "java@infyshine.com"'
+                   
+                    // Fetch latest changes
+                    bat 'git fetch --all'
+ 
+                    // Checkout the target branch
+                    bat "git checkout ${targetBranch}"
+ 
+                    // Merge source branch into target branch
+                    bat "git merge origin/${sourceBranch} --allow-unrelated-histories"
+ 
+                    // Push merged changes back to remote repository
+                    bat "git push origin ${targetBranch}"
+                }
+            }
+        } 
+        stage('Check QA Deployed Image') {
+            steps {
+                script {
+                    bat 'kubectl config use-context DEV_QA'
+                    def imageData = bat(script: """kubectl get pods -n qa --selector app=${FILE} -o custom-columns="IMAGE:.spec.containers[*].image" """, returnStdout: true).trim()
+                    def data = imageData.split('\n')
+                    def qaImage = data[2].trim() // The version is on the third line
+                    env.QAIMAGE = qaImage
+                    echo "Image: ${env.QAIMAGE}"
+                }
+            }
+        }
+
+        stage('Pull From Docker Hub') {
+            steps {
+                script {
+                    bat 'kubectl config use-context UAT'
+                    withDockerRegistry(credentialsId: 'docker') {
+                        docker.image("${env.QAIMAGE}").pull()
+                    }
+                }
+            }
+        }
+
+        stage('Verify Version and Type in UAT') {
+            steps {
+                script {
+                    //getting deployedType(blue/green)
+                    def deployedType = bat(script: """kubectl get pods -n uat --selector app=${FILE} -o custom-columns="VERSION:.metadata.labels.version" """, returnStdout: true).trim()
+                    //getting deployedImage
+                    def deployedImage = bat(script: """kubectl get pods -n uat --selector app=${FILE} -o custom-columns="IMAGE:.spec.containers[*].image" """, returnStdout: true).trim()
+
+                    // Log the raw output for debugging
+                    echo "Type Output: ${deployedType}"
+                    echo "Image Output: ${deployedImage}"
+
+                    // Extract the version value, skipping the header line
+                    def typeLines = deployedType.split('\n')
+                    if (typeLines.size() > 1) {
+                        def type = typeLines[2].trim() // The version is on the third line
+                        echo "Deployed Type: ${type}"
+                        env.TYPE = type
+                        } else {
+                        error "Failed to retrieve Type information!"
+                    }
+
+                    def imageLines = deployedImage.split('\n')
+                    if (imageLines.size() > 1) {
+                        def uatImage = imageLines[2].trim() // The version is on the third line
+                        echo "Deployed Image: ${uatImage}"
+                        env.UATIMAGE = uatImage
+                        } else {
+                        error "Failed to retrieve Image information!"
+                    }
+                        def parts = env.UATIMAGE.split("\\.")
+                            int majorVersion = 0;
+                            int minorVersion = 0;
+                        if(parts.length >= 3){
+                            majorVersion = Integer.parseInt(parts[1])
+                            minorVersion = Integer.parseInt(parts[2])
+                        }
+
+                        // Increment the minor version or reset it and increment the major version if needed
+                        if (minorVersion < 9) {
+                            minorVersion++
+                        } else {
+                            minorVersion = 0
+                            majorVersion++
+                        }
+
+                        def newVersion = "uat.${majorVersion}.${minorVersion}"
+                        env.VERSION = newVersion
+                        echo "newVersion: ${env.VERSION} "
+
+                        def combinedVersion = majorVersion + (minorVersion / 10.0)
+                        def delete = combinedVersion - 0.5
+
+                        // Create the version string to be deleted
+                        def toDeleteVersion = "uat.${delete}"
+                        env.TODELETE = toDeleteVersion
+                        echo "toDelete Version: ${env.TODELETE}"
+                }
+            }
+        }
+
+        stage('Change Tag #QA version and Push to Docker Hub with #UAT version') {
+            steps {
+                script {
+                    withDockerRegistry(credentialsId: 'docker') {
+                        // Tag the image with the version and push it
+                        bat "docker tag ${env.QAIMAGE} ${IMAGE_NAME}:${env.VERSION}"
+                        docker.image("${IMAGE_NAME}:${env.VERSION}").push()
+
+                        // Clean up the local images
+                        bat "docker rmi ${env.QAIMAGE}"
+                        bat "docker rmi ${IMAGE_NAME}:${env.VERSION}"
+                    }
+                }
+            }
+        }
+
+        stage('Apply Kubernetes Configuration') {
+            steps {
+                script {
+                    if (env.TYPE == "green"){
+                        bat "kubectl apply -f D:UAT/UAT_BLUE/${FILE}-blue.yaml -n uat"
+                        bat "kubectl patch deployment ${FILE}-blue -p \"{\\\"spec\\\": {\\\"template\\\": {\\\"spec\\\": {\\\"containers\\\": [{\\\"name\\\": \\\"${FILE}\\\", \\\"image\\\": \\\"${IMAGE_NAME}:${env.VERSION}\\\"}]}}}}\" -n uat"
+                        bat "kubectl patch hpa ${FILE}-hpa --type=json -p \"[{\\\"op\\\": \\\"replace\\\", \\\"path\\\": \\\"/spec/scaleTargetRef/name\\\", \\\"value\\\": \\\"${FILE}-blue\\\"}]\" -n uat"
+                    }
+                    else{
+                        bat "kubectl apply -f D:UAT/UAT_GREEN/${FILE}-green.yaml -n uat"
+                        bat "kubectl patch deployment ${FILE}-green -p \"{\\\"spec\\\": {\\\"template\\\": {\\\"spec\\\": {\\\"containers\\\": [{\\\"name\\\": \\\"${FILE}\\\", \\\"image\\\": \\\"${IMAGE_NAME}:${env.VERSION}\\\"}]}}}}\" -n uat"
+                        bat "kubectl patch hpa ${FILE}-hpa --type=json -p \"[{\\\"op\\\": \\\"replace\\\", \\\"path\\\": \\\"/spec/scaleTargetRef/name\\\", \\\"value\\\": \\\"${FILE}-green\\\"}]\" -n uat"
+                    }
+                }
+            }
+        }
+
+        stage('Checking Deployment Status') {
+        steps {
+            script {
+                echo 'Pausing for 2 minutes...'
+                sleep(time: 2, unit: 'MINUTES')
+
+                // Retrieve deployment status based on the type
+                def deploymentStatus = ""
+                if (env.TYPE == "green") {
+                    deploymentStatus = bat(
+                        script: "kubectl get deployment ${FILE}-blue -o jsonpath=\"{.status.conditions[?(@.type=='Available')].message}\" -n uat",
+                        returnStdout: true
+                    ).trim()
+                } else {
+                    deploymentStatus = bat(
+                        script: "kubectl get deployment ${FILE}-green -o jsonpath=\"{.status.conditions[?(@.type=='Available')].message}\" -n uat",
+                        returnStdout: true
+                    ).trim()
+                }
+
+                        def statusLines = deploymentStatus.split('\n')
+                        def status = statusLines[1].trim()
+
+                echo "Deployment Status: ${status}"
+
+                // Check if deployment is in the desired state
+                if (status == "Deployment has minimum availability.") {
+                    echo "Deployment is running as expected."
+                } else {
+                    if (env.TYPE == "green") {
+                        echo "New deployment is not running. Rolling Back"
+                        bat "kubectl delete -f D:UAT/UAT_BLUE/${FILE}-blue.yaml -n uat"
+                    } else {
+                        echo "New deployment is not running. Rolling Back"
+                        bat "kubectl delete -f D:UAT/UAT_GREEN/${FILE}-green.yaml -n uat"
+                    }
+                    error "New deployment is not in a running state."
+                }
+            }
+        }
+    }
+
+
+        stage('Switch Service Selector') {
+            steps {
+                script {
+
+                    if (env.TYPE == "green") {
+                        bat "kubectl patch service ${FILE}-service -p \"{\\\"spec\\\": {\\\"selector\\\": {\\\"app\\\": \\\"${FILE}\\\", \\\"version\\\": \\\"blue\\\"}}}\" -n uat"
+                        bat "kubectl patch hpa ${FILE}-hpa --type=json -p \"[{\\\"op\\\": \\\"replace\\\", \\\"path\\\": \\\"/spec/scaleTargetRef/name\\\", \\\"value\\\": \\\"${FILE}-blue\\\"}]\" -n uat"
+                    } else {
+                        bat "kubectl patch service ${FILE}-service -p \"{\\\"spec\\\": {\\\"selector\\\": {\\\"app\\\": \\\"${FILE}\\\", \\\"version\\\": \\\"green\\\"}}}\" -n uat"
+                        bat "kubectl patch hpa ${FILE}-hpa --type=json -p \"[{\\\"op\\\": \\\"replace\\\", \\\"path\\\": \\\"/spec/scaleTargetRef/name\\\", \\\"value\\\": \\\"${FILE}-green\\\"}]\" -n uat"
+                    }
+                }
+            }
+        }
+
+        stage('Removing Old Version getting') {
+            steps {
+                script {
+                    if (env.TYPE == "green"){
+                        bat "kubectl delete -f D:UAT/UAT_GREEN/${FILE}-green.yaml -n uat"
+                    }
+                    else{
+                        bat "kubectl delete -f D:UAT/UAT_BLUE/${FILE}-blue.yaml -n uat"
+                    }
+
+                }
+            }
+        }
+
+        stage('Remove old version from Repository') {
+            steps {
+                script {
+                    withCredentials([string(credentialsId: 'docker-token', variable: 'DOCKER_TOKEN')]) {
+                        bat """
+                            C:\\Windows\\System32\\curl -X DELETE -H "Authorization: Bearer ${DOCKER_TOKEN}" https://hub.docker.com/v2/repositories/infyshinetech/${FILE}/tags/${env.TODELETE}/
+                        """
+                    }
+                }
+            }
+        }
+
+        
+    }
+
+    post {
+        success {
+            script {
+                emailext(
+                to: 'java@infyshine.com, devops@infyshine.com',
+                subject: "Deployed Successfully_${JOB_NAME}_${env.BUILD_NUMBER}",
+                body: """<!DOCTYPE html>
+                        <html>
+                        <style>
+                        table, th, td { border:1px solid black; border-style: none; }
+                        </style>
+                        <body>
+                        <div>
+                    <p style="background-color: green; text-align: center; color: aliceblue; height: 30px; font-size: 20px; padding-top: 5px;">
+                        SUCCESS
+                    </p>
+                </div>
+                         <table style="width:100%">
+                            <tr><td>Deployment Status</td><td>: Success</td></tr>
+                            <tr><td>Job</td><td>: ${JOB_NAME}</td></tr>
+                            <tr><td>Deployment Number</td><td>: ${env.BUILD_NUMBER}</td></tr>
+                            <tr><td>Environment</td><td>: UAT</td></tr>
+                            <tr><td>Image Version</td><td>: ${env.VERSION}</td></tr>
+                            <tr><td>Deployment URL</td><td>: ${env.ENV_URL}</td></tr>
+                            <tr><td>Committed by</td><td>: ${env.COMMITTED_BY}</td></tr>
+                            <tr><td>Commit message</td><td>: ${env.COMMIT_MSG}</td></tr>
+                            <tr><td>Description</td><td>: The Deployment of image ${IMAGE_NAME}:${env.VERSION} is Success in UAT Environment</td></tr>
+                        </table>
+                        <div>
+                    <p style="background-color: rgb(228, 228, 230); text-align: center; color: rgb(11, 12, 12); height: 30px; font-size: 20px; padding-top: 5px;">
+                        Note*: Please refer above for Build Logs
+                    </p>
+                </div>
+                        </body>
+                        </html>""",
+                mimeType: 'text/html',
+                from: 'buildnotifications@workshine.com',
+                attachLog: true
+            )
+            }
+            always {
+            cleanWs()
+        }
+        }
+        failure {
+            script {
+                echo "Deployment failed. Rolling Back..."
+                if (env.TYPE == "green") {
+                    bat "kubectl delete -f D:UAT/UAT_BLUE/${FILE}-blue.yaml -n uat"
+                } else {
+                    bat "kubectl delete -f D:UAT/UAT_GREEN/${FILE}-green.yaml -n uat"
+                }
+                emailext(
+                to: 'java@infyshine.com, devops@infyshine.com',
+                subject: "Deployment Failed_${JOB_NAME}_${env.BUILD_NUMBER}",
+                body: """<!DOCTYPE html>
+                        <html>
+                        <style>
+                        table, th, td { border:1px solid black; border-style: none; }
+                        </style>
+                        <body>
+                        <div>
+                    <p style="background-color: red; text-align: center; color: aliceblue; height: 30px; font-size: 20px; padding-top: 5px;">
+                        FAILED
+                    </p>
+                </div>
+                        <table style="width:100%">
+                            <tr><td>Deployment Status</td><td>: Failed</td></tr>
+                            <tr><td>Job</td><td>: ${JOB_NAME}</td></tr>
+                            <tr><td>Deployment Number</td><td>: ${env.BUILD_NUMBER}</td></tr>
+                            <tr><td>Environment</td><td>: UAT</td></tr>
+                            <tr><td>Image Version</td><td>: ${env.VERSION}</td></tr>
+                            <tr><td>Deployment URL</td><td>: ${env.ENV_URL}</td></tr>
+                            <tr><td>Committed by</td><td>: ${env.COMMITTED_BY}</td></tr>
+                            <tr><td>Commit message</td><td>: ${env.COMMIT_MSG}</td></tr>
+                            <tr><td>Description</td><td>: The Deployment of image ${IMAGE_NAME}:${env.VERSION} failed in UAT Environment</td></tr>
+                        </table>
+                        <div>
+                    <p style="background-color: rgb(228, 228, 230); text-align: center; color: rgb(11, 12, 12); height: 30px; font-size: 20px; padding-top: 5px;">
+                        Note*: Please refer above for Build Logs
+                    </p>
+                </div>
+                        </body>
+                        </html>""",
+                mimeType: 'text/html',
+                from: 'buildnotifications@workshine.com',
+                attachLog: true
+            )
+            }
+            always {
+            cleanWs()
+        }
+        }
+    }    
+}
